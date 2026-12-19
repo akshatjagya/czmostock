@@ -14,9 +14,7 @@ from streamlit_autorefresh import st_autorefresh
 # =====================================================
 
 ONEDRIVE_LINK = (
-    "https://1drv.ms/x/c/85250d208930ef66/"
-    "IQAFkHOrAsyTT5rHITiHJ1yHAaC5zGljv29wSwl4YQMYtps"
-    "?e=AvTVgs&download=1"
+    "https://1drv.ms/x/c/85250d208930ef66/IQA0gocaEdJrS6ks0O-hYiJzAWvm5Ph9Iep4HuPD-DRwLU4?e=2MCHnb&download=1"
 )
 
 st.set_page_config(
