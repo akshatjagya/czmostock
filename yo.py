@@ -4,6 +4,7 @@ import re
 from datetime import datetime
 from io import BytesIO
 from zoneinfo import ZoneInfo
+from urllib.parse import quote
 
 import pandas as pd
 import requests
@@ -13,6 +14,7 @@ import streamlit as st
 REFRESH_SECONDS = 30
 STOCK_COLUMNS = ["Order ID", "Product", "Car", "Seater", "Colour", "Packed On"]
 QUALITIES = ["Cosmo", "Krystal", "Sapphire"]
+DEALER_COLUMNS = ["Car", "Product", "Seater", "Colour"]
 IST = ZoneInfo("Asia/Kolkata")
 
 st.set_page_config(
@@ -76,20 +78,35 @@ def get_secret(name):
         return ""
 
 
-password_secret = get_secret("APP_PASSWORD")
-if not password_secret:
-    st.error("App password is not configured. Add APP_PASSWORD in Streamlit Secrets.")
+def authenticate(password, admin_password, dealer_password):
+    if admin_password and hmac.compare_digest(password.encode(), admin_password.encode()):
+        return "admin"
+    if (dealer_password and dealer_password != admin_password
+            and hmac.compare_digest(password.encode(), dealer_password.encode())):
+        return "dealer"
+    return None
+
+
+admin_password = get_secret("APP_PASSWORD")
+dealer_password = get_secret("DEALER_PASSWORD")
+if not admin_password:
+    st.error("Admin password is not configured. Add APP_PASSWORD in Streamlit Secrets.")
     st.stop()
 
-if not st.session_state.get("authenticated", False):
+role = st.session_state.get("access_role")
+if role not in ("admin", "dealer") or (role == "dealer" and
+        (not dealer_password or dealer_password == admin_password)):
+    st.session_state.pop("access_role", None)
     st.title("CARIZMO")
     st.caption("Stock & Order Management")
     with st.form("login", clear_on_submit=True):
-        password = st.text_input("Password", type="password")
+        password = st.text_input("Access password", type="password")
         submitted = st.form_submit_button("Login", width="stretch")
     if submitted:
-        if hmac.compare_digest(password.encode(), password_secret.encode()):
-            st.session_state["authenticated"] = True
+        matched_role = authenticate(password, admin_password, dealer_password)
+        if matched_role:
+            st.session_state.clear()
+            st.session_state["access_role"] = matched_role
             st.rerun()
         else:
             st.error("Incorrect password. Please try again.")
@@ -137,27 +154,15 @@ def natural_order_id(value):
 
 
 def sort_newest(data):
-    """Newest packed date first; natural descending Order ID breaks ties.
-    Records without a valid date appear after dated records.
-    """
-    dates = (
-        data["Packed On"].map(parse_packed_date).tolist()
-        if "Packed On" in data.columns else [pd.NaT] * len(data)
+    """Highest natural Order ID first, regardless of packing date."""
+    if "Order ID" not in data.columns:
+        return data.reset_index(drop=True)
+    values = data["Order ID"].tolist()
+    indexes = sorted(
+        range(len(data)),
+        key=lambda i: (bool(clean_value(values[i])), natural_order_id(values[i])),
+        reverse=True,
     )
-    ids = (
-        data["Order ID"].map(natural_order_id).tolist()
-        if "Order ID" in data.columns else [()] * len(data)
-    )
-
-    def sort_key(i):
-        date = dates[i]
-        return (
-            not pd.isna(date),
-            date if pd.notna(date) else pd.Timestamp.min,
-            ids[i],
-        )
-
-    indexes = sorted(range(len(data)), key=sort_key, reverse=True)
     return data.iloc[indexes].reset_index(drop=True)
 
 
@@ -289,13 +294,81 @@ def clear_stock_filters():
     st.session_state["stock_search"] = ""
 
 
+# ---------------- STOCK SUMMARY & SHARING ----------------
+def stock_summary(data):
+    """Count each matching stock row once; unmatched products go into Other."""
+    cars = data["Car"].map(clean_value).replace("", "Not specified")
+    products = data["Product"].map(clean_value).str.casefold()
+    category = pd.Series("Other", index=data.index, dtype="object")
+    for quality in reversed(QUALITIES):
+        category.loc[products.str.contains(quality.casefold(), regex=False)] = quality
+    grouped = (
+        pd.DataFrame({"Car": cars, "Quality": category})
+        .groupby(["Car", "Quality"], sort=False).size().unstack(fill_value=0)
+        .reindex(index=cars.drop_duplicates().tolist(), fill_value=0)
+    )
+    columns = QUALITIES + (["Other"] if "Other" in grouped.columns else [])
+    grouped = grouped.reindex(columns=columns, fill_value=0)
+    grouped["Total"] = grouped.sum(axis=1)
+    return grouped.reset_index()
+
+
+def availability_table(data):
+    """Public dealer table: no customer information, IDs, or packing dates."""
+    fields = data.reindex(columns=DEALER_COLUMNS, fill_value="").copy()
+    for col in DEALER_COLUMNS:
+        fields[col] = fields[col].map(clean_value).replace("", "Not specified")
+    return (
+        fields.groupby(DEALER_COLUMNS, as_index=False, sort=False)
+        .size().rename(columns={"size": "Available"})
+    )
+
+
+def stock_only_for_dealer(data):
+    """Enforce the dealer data boundary server-side before storing/rendering."""
+    stock = data.loc[data["Party Name"].str.casefold().eq("stock")]
+    return stock.reindex(columns=DEALER_COLUMNS, fill_value="").copy()
+
+
+def whatsapp_message(data):
+    rows = availability_table(data)
+    lines = ["CARIZMO | AVAILABLE STOCK", ""]
+    for (car, product), group in rows.groupby(["Car", "Product"], sort=False):
+        lines.append(f"*{car} | {product}*")
+        for row in group.itertuples(index=False, name=None):
+            _, _, seater, colour, quantity = row
+            seat_label = f" · {seater} seater" if seater.isdigit() else (
+                f" · {seater}" if seater != "Not specified" else ""
+            )
+            unit = "set" if quantity == 1 else "sets"
+            lines.append(f"• {colour}{seat_label} — {quantity} {unit}")
+        lines.append("")
+    lines.extend([f"Total: {len(data)} sets", "Subject to current stock availability."])
+    return "\n".join(lines)
+
+
+def sharing_panel(data):
+    if data.empty:
+        return
+    with st.expander("Share stock on WhatsApp"):
+        st.caption("This message includes only the current filtered stock. No Order IDs or packing dates.")
+        message = whatsapp_message(data)
+        url = "https://wa.me/?text=" + quote(message, safe="")
+        if len(url) <= 1800:
+            st.link_button("Share on WhatsApp", url, width="stretch", type="primary")
+        else:
+            st.info("Message is long. Use the copy control or narrow your filters before sharing.")
+        st.code(message, language=None, wrap_lines=True)
+
+
 # ---------------- STOCK PAGE ----------------
-def stock_page(stock):
+def stock_page(stock, dealer=False):
     st.subheader("Available Stock")
 
     # Only six requested columns are ever sent to the stock table or CSV.
-    absent = [col for col in STOCK_COLUMNS if col not in stock.columns]
-    display = stock.reindex(columns=STOCK_COLUMNS, fill_value="").copy()
+    visible_columns = DEALER_COLUMNS if dealer else STOCK_COLUMNS
+    absent = [col for col in visible_columns if col not in stock.columns]
+    display = stock.reindex(columns=visible_columns, fill_value="").copy()
 
     if absent:
         st.warning("Missing Excel fields: " + ", ".join(absent))
@@ -309,7 +382,7 @@ def stock_page(stock):
         )
 
     query = st.text_input(
-        "Search stock", placeholder="Order ID, car, colour…", key="stock_search",
+        "Search stock", placeholder="Car, product, colour…" if dealer else "Order ID, car, colour…", key="stock_search",
         label_visibility="collapsed",
     )
 
@@ -343,9 +416,20 @@ def stock_page(stock):
     result = search(result, query)
 
     st.markdown(f"**{len(result)}** matching · **{len(stock)}** total stock")
-    st.caption("Newest first · Swipe table sideways · Tap headings to sort.")
-    show_table(result, "stock_table")
-    download(result, "carizmo_stock.csv", "download_stock")
+    with st.expander("Car-wise stock summary"):
+        st.caption("Based on your current filters. One row is counted as one set.")
+        summary = stock_summary(result)
+        show_table(summary, "stock_summary")
+    sharing_panel(result)
+
+    if dealer:
+        st.caption("Available sets by car, product, seater and colour.")
+        detail = availability_table(result)
+    else:
+        st.caption("Highest Order ID first · Swipe table sideways · Tap headings to sort.")
+        detail = result
+    show_table(detail, "stock_table")
+    download(detail, "carizmo_stock.csv", "download_stock")
 
 
 # ---------------- ORDERS PAGE ----------------
@@ -370,7 +454,7 @@ def orders_page(orders):
     result = search(result, query)
 
     st.markdown(f"**{len(result)}** matching · **{len(orders)}** total orders")
-    st.caption("Newest first · Swipe sideways · Tap headings to sort.")
+    st.caption("Highest Order ID first · Swipe sideways · Tap headings to sort.")
     show_table(result, "orders_table")
     download(result, "carizmo_orders.csv", "download_orders")
 
@@ -392,7 +476,7 @@ def parties_page(orders):
             summary["Party Name"].str.contains(query.strip(), case=False, na=False, regex=False)
         ]
     st.markdown(f"**{len(summary)}** matching parties")
-    st.caption("Parties with the newest packed orders appear first.")
+    st.caption("Parties with the highest Order ID appear first.")
     show_table(summary, "parties_table")
 
     st.markdown("**View orders of a party**")
@@ -413,11 +497,17 @@ def parties_page(orders):
 # ---------------- NAVIGATION ----------------
 st.title("CARIZMO")
 
-with st.container(key="bottom_nav"):
-    page = st.radio(
-        "Navigation", ["📦 Stock", "📋 Orders", "👥 Parties"],
-        horizontal=True, index=0, key="navigation", label_visibility="collapsed",
-    )
+st.caption("Admin access" if role == "admin" else "Dealer access · Available stock only")
+if role == "admin":
+    if not dealer_password or dealer_password == admin_password:
+        st.caption("Dealer access is disabled until a different DEALER_PASSWORD is configured.")
+    with st.container(key="bottom_nav"):
+        page = st.radio(
+            "Navigation", ["📦 Stock", "📋 Orders", "👥 Parties"],
+            horizontal=True, index=0, key="navigation", label_visibility="collapsed",
+        )
+else:
+    page = "📦 Stock"
 
 
 # ---------------- LIVE DASHBOARD ----------------
@@ -427,21 +517,30 @@ def force_refresh():
 
 @st.fragment(run_every=f"{REFRESH_SECONDS}s")
 def live_dashboard():
+    # Guard the fragment on every automatic refresh as well as full reruns.
+    if st.session_state.get("access_role") != role:
+        st.rerun()
     # Callback runs before data loading, so manual refresh fetches immediately.
     st.button("↻ Refresh data", key="refresh_data",
               on_click=force_refresh, width="stretch")
     try:
         data, last_synced = load_orders(ONEDRIVE_LINK)
-        st.session_state["last_good_data"] = (data, last_synced)
+        if role == "dealer":
+            data = stock_only_for_dealer(data)
+        st.session_state["last_good_data_" + role] = (data, last_synced)
         st.caption(f"🟢 Last synced: {last_synced:%d/%m/%y · %I:%M:%S %p} · Auto: 30s")
     except Exception:
         logging.exception("Carizmo workbook refresh failed")
-        previous = st.session_state.get("last_good_data")
+        previous = st.session_state.get("last_good_data_" + role)
         if previous is None:
             st.error("Unable to load Excel. Check the OneDrive link and file permissions, then refresh.")
             return
         data, last_synced = previous
         st.warning(f"Refresh failed. Showing saved data from {last_synced:%d/%m/%y %I:%M:%S %p}.")
+
+    if role == "dealer":
+        stock_page(data.reindex(columns=DEALER_COLUMNS, fill_value=""), dealer=True)
+        return
 
     is_stock = data["Party Name"].str.casefold().eq("stock")
     stock = data.loc[is_stock].copy()
