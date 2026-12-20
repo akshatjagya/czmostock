@@ -14,6 +14,7 @@ import streamlit as st
 REFRESH_SECONDS = 30
 STOCK_COLUMNS = ["Order ID", "Product", "Car", "Seater", "Colour", "Packed On"]
 QUALITIES = ["Cosmo", "Krystal", "Sapphire"]
+STOCK_PRICES = {}
 DEALER_COLUMNS = ["Car", "Product", "Seater", "Colour"]
 IST = ZoneInfo("Asia/Kolkata")
 
@@ -111,6 +112,26 @@ if role not in ("admin", "dealer") or (role == "dealer" and
         else:
             st.error("Incorrect password. Please try again.")
     st.stop()
+
+def load_stock_prices():
+    """Read private rates for the admin only, without exposing them in source."""
+    try:
+        config = st.secrets["STOCK_PRICES"]
+        prices = {}
+        for quality in QUALITIES:
+            rates = config[quality]
+            values = {group: int(rates[group]) for group in ("5", "7/8")}
+            if any(price <= 0 for price in values.values()):
+                return {}
+            prices[quality] = values
+        return prices
+    except (KeyError, FileNotFoundError, TypeError, ValueError):
+        return {}
+
+
+if role == "admin":
+    STOCK_PRICES = load_stock_prices()
+
 
 ONEDRIVE_LINK = get_secret("ONEDRIVE_LINK")
 if not ONEDRIVE_LINK:
@@ -313,6 +334,43 @@ def stock_summary(data):
     return grouped.reset_index()
 
 
+def summary_seater(value):
+    """Normalize labels like 5 STR and 5 Seater, without merging 7 and 8."""
+    text = clean_value(value)
+    if not text:
+        return "Not specified"
+    normalized = re.sub(r"\s*(?:seaters?|strs?|seats?)\.?\s*$", "", text.casefold()).strip()
+    normalized = re.sub(r"(?<=\d)\.0+\b", "", normalized)
+    if re.fullmatch(r"\d+", normalized):
+        return str(int(normalized))
+    if re.fullmatch(r"[78]\s*(?:/|-|&|or)\s*[78]", normalized):
+        return "7/8" if set(re.findall(r"\d", normalized)) == {"7", "8"} else normalized
+    return text
+
+
+def car_seater_summary(data):
+    """One row per car and seater, with a count for each product quality."""
+    cars = data["Car"].map(clean_value).replace("", "Not specified")
+    seaters = data["Seater"].map(summary_seater)
+    products = data["Product"].map(clean_value).str.casefold()
+    category = pd.Series("Other", index=data.index, dtype="object")
+    for quality in reversed(QUALITIES):
+        category.loc[products.str.contains(quality.casefold(), regex=False)] = quality
+    keys = pd.DataFrame({"Car": cars, "Seater": seaters})
+    if data.empty:
+        return pd.DataFrame(columns=["Car", "Seater", *QUALITIES, "Total"])
+    grouped = (
+        keys.assign(Quality=category)
+        .groupby(["Car", "Seater", "Quality"], sort=False)
+        .size().unstack(fill_value=0)
+        .reindex(index=pd.MultiIndex.from_frame(keys.drop_duplicates()), fill_value=0)
+    )
+    columns = QUALITIES + (["Other"] if "Other" in grouped.columns else [])
+    grouped = grouped.reindex(columns=columns, fill_value=0)
+    grouped["Total"] = grouped.sum(axis=1)
+    return grouped.reset_index()
+
+
 def availability_table(data):
     """Public dealer table: no customer information, IDs, or packing dates."""
     fields = data.reindex(columns=DEALER_COLUMNS, fill_value="").copy()
@@ -359,6 +417,93 @@ def sharing_panel(data):
         else:
             st.info("Message is long. Use the copy control or narrow your filters before sharing.")
         st.code(message, language=None, wrap_lines=True)
+
+
+# ---------------- ADMIN STOCK VALUATION ----------------
+def valuation_quality(product):
+    """Match a known series; distinct variants without a rate are unpriced."""
+    name = clean_value(product).casefold()
+    if re.search(r"\bkrystal[\s_-]*select\b", name):
+        return None
+    matches = [q for q in STOCK_PRICES
+               if re.search(r"\b" + re.escape(q.casefold()) + r"\b", name)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def valuation_seater(value):
+    name = clean_value(value).casefold().strip()
+    name = re.sub(r"\s*(?:seaters?|strs?|seats?)\.?\s*$", "", name)
+    # Accept 5 / 7 / 8, and combined labels such as 7/8 STR.
+    name = re.sub(r"(?<=\d)\.0+\b", "", name)
+    name = re.sub(r"\s+", "", name)
+    if name == "5":
+        return "5"
+    if name in ("7", "8", "7/8", "8/7", "7-8", "7&8", "7or8"):
+        return "7/8"
+    return None
+
+
+def stock_valuation(data):
+    grouped = {}
+    unpriced = 0
+    total = 0
+    for product, seater in data.reindex(columns=["Product", "Seater"], fill_value="").itertuples(index=False, name=None):
+        quality = valuation_quality(product)
+        seat_group = valuation_seater(seater)
+        price = STOCK_PRICES.get(quality, {}).get(seat_group)
+        if price is None:
+            unpriced += 1
+            continue
+        grouped[(quality, seat_group)] = grouped.get((quality, seat_group), 0) + 1
+        total += price
+    return total, unpriced, grouped
+
+
+def rupees(amount):
+    digits = str(int(amount))
+    if len(digits) <= 3:
+        return "₹" + digits
+    rest, tail = digits[:-3], digits[-3:]
+    groups = []
+    while rest:
+        groups.insert(0, rest[-2:])
+        rest = rest[:-2]
+    return "₹" + ",".join(groups + [tail])
+
+
+def show_admin_valuation(all_stock, filtered_stock):
+    # Never render prices in the dealer view or WhatsApp output.
+    if st.session_state.get("access_role") != "admin":
+        return
+    if not STOCK_PRICES:
+        st.warning("Stock valuation is not configured. Add all six rates under STOCK_PRICES in Streamlit Secrets.")
+        return
+    total, unknown, _ = stock_valuation(all_stock)
+    filtered, filtered_unknown, breakdown = stock_valuation(filtered_stock)
+
+    st.markdown(f"**Total stock value: {rupees(total)}**")
+    st.markdown(f"**Filtered stock value: {rupees(filtered)}**")
+    if unknown:
+        st.warning(
+            f"{unknown} of {len(all_stock)} stock sets have no configured price "
+            f"({filtered_unknown} in current results). Values exclude these sets."
+        )
+    with st.expander("Valuation breakdown"):
+        st.caption("Current filters · Provided unit prices · One set per Excel row")
+        rows = [
+            {
+                "Quality": quality,
+                "Seater": seat_group,
+                "Sets": count,
+                "Unit price": rupees(STOCK_PRICES[quality][seat_group]),
+                "Stock value": rupees(count * STOCK_PRICES[quality][seat_group]),
+            }
+            for (quality, seat_group), count in breakdown.items()
+        ]
+        if rows:
+            show_table(pd.DataFrame(rows), "stock_valuation_table")
+        else:
+            st.info("No priced stock in the current selection.")
 
 
 # ---------------- STOCK PAGE ----------------
@@ -416,10 +561,15 @@ def stock_page(stock, dealer=False):
     result = search(result, query)
 
     st.markdown(f"**{len(result)}** matching · **{len(stock)}** total stock")
+    if not dealer:
+        show_admin_valuation(display, result)
     with st.expander("Car-wise stock summary"):
         st.caption("Based on your current filters. One row is counted as one set.")
         summary = stock_summary(result)
         show_table(summary, "stock_summary")
+    with st.expander("Car & seater-wise stock summary"):
+        st.caption("Current filters · 7 and 8 seaters are counted separately.")
+        show_table(car_seater_summary(result), "car_seater_summary")
     sharing_panel(result)
 
     if dealer:
