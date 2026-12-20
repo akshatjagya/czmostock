@@ -1,5 +1,6 @@
 import hmac
 import logging
+import re
 from datetime import datetime
 from io import BytesIO
 from zoneinfo import ZoneInfo
@@ -41,8 +42,9 @@ st.markdown("""
         right: 0;
         width: 100%;
         z-index: 999;
-        background: var(--background-color, #ffffff);
-        border-top: 1px solid rgba(128,128,128,.25);
+        background: #111111 !important;
+        color: #ffffff !important;
+        border-top: 1px solid #333333;
         padding: 10px 12px calc(12px + env(safe-area-inset-bottom, 0px));
         box-shadow: 0 -3px 16px rgba(0,0,0,.06);
     }
@@ -54,6 +56,9 @@ st.markdown("""
         gap: 6px;
     }
     .st-key-bottom_nav label {min-height: 44px;}
+    .st-key-bottom_nav label,
+    .st-key-bottom_nav label p,
+    .st-key-bottom_nav span {color: #ffffff !important;}
     @media (max-width: 640px) {
         .block-container {padding-left: .75rem; padding-right: .75rem;}
         h1 {font-size: 1.5rem !important;}
@@ -105,6 +110,57 @@ def clean_value(value):
     return str(value).strip()
 
 
+def parse_packed_date(value):
+    """Read Excel dates, Excel serial numbers, and common date strings."""
+    if pd.isna(value) or str(value).strip() == "":
+        return pd.NaT
+    if isinstance(value, (int, float)):
+        parsed = pd.to_datetime(value, unit="D", origin="1899-12-30", errors="coerce")
+    elif isinstance(value, str):
+        iso = bool(re.match(r"^\d{4}-\d{2}-\d{2}", value.strip()))
+        parsed = pd.to_datetime(value, dayfirst=not iso, errors="coerce")
+    else:
+        parsed = pd.to_datetime(value, errors="coerce")
+    if pd.isna(parsed):
+        return pd.NaT
+    if parsed.tzinfo is not None:
+        parsed = parsed.tz_localize(None)
+    return parsed
+
+
+def natural_order_id(value):
+    """Compare numeric components as numbers: CZ100 sorts after CZ99."""
+    return tuple(
+        (1, int(part)) if part.isdigit() else (0, part.casefold())
+        for part in re.split(r"(\d+)", clean_value(value))
+    )
+
+
+def sort_newest(data):
+    """Newest packed date first; natural descending Order ID breaks ties.
+    Records without a valid date appear after dated records.
+    """
+    dates = (
+        data["Packed On"].map(parse_packed_date).tolist()
+        if "Packed On" in data.columns else [pd.NaT] * len(data)
+    )
+    ids = (
+        data["Order ID"].map(natural_order_id).tolist()
+        if "Order ID" in data.columns else [()] * len(data)
+    )
+
+    def sort_key(i):
+        date = dates[i]
+        return (
+            not pd.isna(date),
+            date if pd.notna(date) else pd.Timestamp.min,
+            ids[i],
+        )
+
+    indexes = sorted(range(len(data)), key=sort_key, reverse=True)
+    return data.iloc[indexes].reset_index(drop=True)
+
+
 @st.cache_data(ttl=25, show_spinner=False, max_entries=4)
 def load_orders(link):
     response = requests.get(
@@ -143,17 +199,7 @@ def load_orders(link):
     # Use short date formatting and real date sorting where possible.
     if "Packed On" in data.columns:
         raw = data["Packed On"]
-        def parse_date(value):
-            if pd.isna(value) or str(value).strip() == "":
-                return pd.NaT
-            if isinstance(value, (int, float)):
-                return pd.to_datetime(value, unit="D", origin="1899-12-30", errors="coerce")
-            if isinstance(value, str):
-                if len(value) >= 10 and value[4:5] == "-":
-                    return pd.to_datetime(value, errors="coerce")
-                return pd.to_datetime(value, dayfirst=True, errors="coerce")
-            return pd.to_datetime(value, errors="coerce")
-        dates = raw.map(parse_date)
+        dates = raw.map(parse_packed_date)
         nonempty = raw.notna() & raw.astype(str).str.strip().ne("")
         if dates[nonempty].notna().all():
             data["Packed On"] = pd.to_datetime(dates)
@@ -161,7 +207,7 @@ def load_orders(link):
             # Preserve original text rather than losing unrecognized dates.
             data["Packed On"] = raw.map(clean_value)
 
-    return data, datetime.now(IST)
+    return sort_newest(data), datetime.now(IST)
 
 
 # ---------------- HELPERS ----------------
@@ -297,7 +343,7 @@ def stock_page(stock):
     result = search(result, query)
 
     st.markdown(f"**{len(result)}** matching · **{len(stock)}** total stock")
-    st.caption("Swipe table sideways · Tap a column heading to sort.")
+    st.caption("Newest first · Swipe table sideways · Tap headings to sort.")
     show_table(result, "stock_table")
     download(result, "carizmo_stock.csv", "download_stock")
 
@@ -324,7 +370,7 @@ def orders_page(orders):
     result = search(result, query)
 
     st.markdown(f"**{len(result)}** matching · **{len(orders)}** total orders")
-    st.caption("Swipe sideways · Tap a column heading to sort.")
+    st.caption("Newest first · Swipe sideways · Tap headings to sort.")
     show_table(result, "orders_table")
     download(result, "carizmo_orders.csv", "download_orders")
 
@@ -334,9 +380,8 @@ def parties_page(orders):
     st.subheader("Party Dashboard")
     party_data = orders[orders["Party Name"].ne("")]
     summary = (
-        party_data.groupby("Party Name", as_index=False)
+        party_data.groupby("Party Name", as_index=False, sort=False)
         .size().rename(columns={"size": "Total Orders"})
-        .sort_values("Total Orders", ascending=False)
     )
     query = st.text_input(
         "Search party", placeholder="Party name…", key="party_search",
@@ -347,6 +392,7 @@ def parties_page(orders):
             summary["Party Name"].str.contains(query.strip(), case=False, na=False, regex=False)
         ]
     st.markdown(f"**{len(summary)}** matching parties")
+    st.caption("Parties with the newest packed orders appear first.")
     show_table(summary, "parties_table")
 
     st.markdown("**View orders of a party**")
